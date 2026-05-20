@@ -1,0 +1,3 @@
+{
+  "extends": "@shiftline/config/tsconfig.base.json"
+}

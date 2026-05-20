@@ -1,0 +1,14 @@
+packages:
+  - apps/*
+  - packages/*
+catalog:
+  dotenv: ^17.4.2
+  zod: ^4.4.3
+  "@types/node": ^25.6.2
+  vitest: ^4.1.5
+  "@vitest/ui": ^4.1.5
+  "@vitest/coverage-v8": ^4.1.5
+  jsdom: ^29.1.1
+  "@playwright/test": ^1.59.1
+  playwright: ^1.59.1
+  "@prisma/client": ^7.8.0
