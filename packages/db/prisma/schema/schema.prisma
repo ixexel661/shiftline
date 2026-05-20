@@ -1,10 +1,79 @@
 generator client {
-  provider = "prisma-client"
-  output   = "../generated"
+  provider     = "prisma-client"
+  output       = "../generated"
   moduleFormat = "esm"
-  runtime = "nodejs"
+  runtime      = "nodejs"
 }
 
 datasource db {
   provider = "postgresql"
+}
+
+enum Role {
+  ADMIN
+  USER
+}
+
+model User {
+  id           String    @id @default(uuid())
+  name         String
+  email        String    @unique
+  passwordHash String
+  role         Role      @default(USER)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  sessions     Session[]
+}
+
+model Session {
+  id        String   @id @default(uuid())
+  userId    String
+  token     String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+enum LogType {
+  CHECK
+  UPDATE_AVAILABLE
+  UPDATE_STARTED
+  UPDATE_SUCCESS
+  UPDATE_FAILED
+  ERROR
+}
+
+model Container {
+  id            String         @id @default(uuid())
+  name          String
+  dockerName    String
+  image         String
+  tag           String         @default("latest")
+  autoUpdate    Boolean        @default(false)
+  currentDigest String?
+  latestDigest  String?
+  hasUpdate     Boolean        @default(false)
+  lastCheckedAt DateTime?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  logs          ContainerLog[]
+}
+
+model ContainerLog {
+  id          String    @id @default(uuid())
+  containerId String
+  container   Container @relation(fields: [containerId], references: [id], onDelete: Cascade)
+  type        LogType
+  message     String
+  metadata    Json?
+  createdAt   DateTime  @default(now())
+}
+
+model RegistryConfig {
+  id        String   @id @default(uuid())
+  registry  String   @unique
+  username  String?
+  password  String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }

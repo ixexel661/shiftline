@@ -1,286 +1,129 @@
+import prisma from "@shiftline/db";
+import { checkForUpdate } from "../lib/registry";
+import { emitSocket } from "../lib/socket";
 import { inngest } from "./client.js";
 
 type AppFunction = ReturnType<typeof inngest.createFunction>;
 
-/**
- * Example email sending function
- * Triggered by: inngest.send({ name: "app/email.send", data: { to, subject, body } })
- * @see https://www.inngest.com/docs/functions
- */
-export const sendEmail: AppFunction = inngest.createFunction(
-  {
-    id: "send-email",
-    // Retry configuration
-    retries: 3,
-    triggers: [{ event: "app/email.send" }],
-  },
-  async ({ event, step }) => {
-    const { to } = event.data;
+export const checkAllContainers: AppFunction = inngest.createFunction(
+	{
+		id: "check-all-containers",
+		triggers: [{ cron: "0 * * * *" }],
+	},
+	async ({ step }) => {
+		const containers = await step.run("fetch-containers", () =>
+			prisma.container.findMany({ where: { hasUpdate: false } }),
+		);
 
-    // Use steps for reliable execution with automatic retries
-    const result = await step.run("send-email", async () => {
-      // TODO: Implement your email sending logic here
-      // Example with a hypothetical email service:
-      // await emailService.send({ to, subject, body, templateId });
+		const registryConfigs = await step.run("fetch-registry-configs", () => prisma.registryConfig.findMany());
 
-      // Simulate email sending
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+		let updatesFound = 0;
 
-      return {
-        sent: true,
-        to,
-        timestamp: new Date().toISOString(),
-      };
-    });
+		for (const container of containers) {
+			await step.run(`check-${container.id}`, async () => {
+				emitSocket("container:checking", { id: container.id });
 
-    return result;
-  },
+				const result = await checkForUpdate(
+					container.image,
+					container.tag,
+					container.currentDigest,
+					registryConfigs,
+				);
+
+				const logType = result.error ? "ERROR" : result.hasUpdate ? "UPDATE_AVAILABLE" : "CHECK";
+				const message = result.error
+					? `Check failed: ${result.error}`
+					: result.hasUpdate
+						? `Update available (${container.currentDigest?.slice(7, 19)} → ${result.latestDigest?.slice(7, 19)})`
+						: "Up to date";
+
+				await prisma.containerLog.create({ data: { containerId: container.id, type: logType, message } });
+
+				const updated = await prisma.container.update({
+					where: { id: container.id },
+					data: {
+						hasUpdate: result.hasUpdate,
+						latestDigest: result.latestDigest ?? container.latestDigest,
+						lastCheckedAt: new Date(),
+					},
+				});
+
+				emitSocket("container:status", updated);
+
+				if (result.hasUpdate) updatesFound++;
+
+				if (result.hasUpdate && container.autoUpdate) {
+					await inngest.send({
+						name: "container/update.requested",
+						data: { containerId: container.id },
+					});
+				}
+			});
+		}
+
+		emitSocket("containers:refreshed", {});
+		return { checked: containers.length, updatesFound };
+	},
 );
 
-/**
- * Example notification function
- * Supports different notification types: push, in-app, sms
- */
-export const sendNotification: AppFunction = inngest.createFunction(
-  {
-    id: "send-notification",
-    retries: 3,
-    triggers: [{ event: "app/notification.send" }],
-  },
-  async ({ event, step }) => {
-    const { userId, type } = event.data;
+export const checkSingleContainer: AppFunction = inngest.createFunction(
+	{
+		id: "check-single-container",
+		retries: 2,
+		triggers: [{ event: "container/check.requested" }],
+	},
+	async ({ event, step }) => {
+		const { containerId } = event.data as { containerId: string };
 
-    const result = await step.run("send-notification", async () => {
-      // TODO: Implement your notification logic here
-      // switch (type) {
-      //   case "push":
-      //     await pushService.send(userId, { title, message, data });
-      //     break;
-      //   case "in-app":
-      //     await inAppNotificationService.create(userId, { title, message, data });
-      //     break;
-      //   case "sms":
-      //     await smsService.send(userId, message);
-      //     break;
-      // }
+		const container = await step.run("fetch-container", () =>
+			prisma.container.findUnique({ where: { id: containerId } }),
+		);
 
-      // Simulate notification processing
-      await new Promise((resolve) => setTimeout(resolve, 500));
+		if (!container) throw new Error(`Container ${containerId} not found`);
 
-      return {
-        sent: true,
-        type,
-        userId,
-        timestamp: new Date().toISOString(),
-      };
-    });
+		const registryConfigs = await step.run("fetch-registry-configs", () => prisma.registryConfig.findMany());
 
-    return result;
-  },
+		const result = await step.run("check-registry", () =>
+			checkForUpdate(container.image, container.tag, container.currentDigest, registryConfigs),
+		);
+
+		await step.run("update-db", async () => {
+			const logType = result.error ? "ERROR" : result.hasUpdate ? "UPDATE_AVAILABLE" : "CHECK";
+			const message = result.error
+				? `Check failed: ${result.error}`
+				: result.hasUpdate
+					? `Update available`
+					: "Up to date";
+
+			await prisma.containerLog.create({ data: { containerId, type: logType, message } });
+
+			const updated = await prisma.container.update({
+				where: { id: containerId },
+				data: {
+					hasUpdate: result.hasUpdate,
+					latestDigest: result.latestDigest ?? container.latestDigest,
+					lastCheckedAt: new Date(),
+				},
+			});
+
+			emitSocket("container:status", updated);
+		});
+
+		return result;
+	},
 );
 
-/**
- * Example data processing function with multiple steps
- * Demonstrates step-based workflows for complex operations
- */
-export const processData: AppFunction = inngest.createFunction(
-  {
-    id: "process-data",
-    retries: 2,
-    // Cancel if another run for the same dataId starts
-    cancelOn: [
-      {
-        event: "app/data.cancel",
-        match: "data.dataId",
-      },
-    ],
-    triggers: [{ event: "app/data.process" }],
-  },
-  async ({ event, step }) => {
-    const { dataId, operation } = event.data;
-
-    // Step 1: Validate input
-    await step.run("validate", async () => {
-      if (!dataId) {
-        throw new Error("Data ID is required");
-      }
-    });
-
-    // Step 2: Process data based on operation
-    const result = await step.run("process", async () => {
-      // TODO: Implement your data processing logic here
-      // const data = await database.getData(dataId);
-      // switch (operation) {
-      //   case "transform":
-      //     return await transformData(data);
-      //   case "aggregate":
-      //     return await aggregateData(data);
-      //   case "export":
-      //     return await exportData(data);
-      // }
-
-      // Simulate data processing
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-
-      return {
-        processed: true,
-        dataId,
-        operation,
-      };
-    });
-
-    // Step 3: Send completion notification
-    await step.sendEvent("send-completion-notification", {
-      name: "app/notification.send",
-      data: {
-        userId: "system",
-        type: "in-app" as const,
-        title: "Processing Complete",
-        message: `Data ${dataId} has been ${operation}ed successfully`,
-      },
-    });
-
-    return {
-      ...result,
-      timestamp: new Date().toISOString(),
-    };
-  },
+export const cleanupExpiredSessions: AppFunction = inngest.createFunction(
+	{
+		id: "cleanup-expired-sessions",
+		triggers: [{ cron: "0 2 * * *" }],
+	},
+	async ({ step }) => {
+		const deleted = await step.run("delete-expired", () =>
+			prisma.session.deleteMany({ where: { expiresAt: { lt: new Date() } } }),
+		);
+		return { deleted: deleted.count };
+	},
 );
 
-/**
- * Example scheduled function (cron job)
- * Runs every hour - customize the cron pattern as needed
- * @see https://www.inngest.com/docs/guides/scheduled-functions
- */
-export const hourlyCleanup: AppFunction = inngest.createFunction(
-  {
-    id: "hourly-cleanup",
-    triggers: [{ cron: "0 * * * *" }], // Every hour at minute 0
-  },
-  async ({ step }) => {
-    const result = await step.run("cleanup", async () => {
-      // TODO: Implement your cleanup logic here
-      // await database.deleteExpiredSessions();
-      // await cache.clearStale();
-
-      // Simulate cleanup
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-
-      return {
-        cleaned: true,
-        timestamp: new Date().toISOString(),
-      };
-    });
-
-    return result;
-  },
-);
-
-/**
- * Example daily report function with timezone
- * Runs at 9 AM UTC - change timezone as needed
- */
-export const dailyReport: AppFunction = inngest.createFunction(
-  {
-    id: "daily-report",
-    triggers: [{ cron: "TZ=UTC 0 9 * * *" }], // 9 AM UTC every day
-  },
-  async ({ step }) => {
-    // Step 1: Generate report data
-    const reportData = await step.run("generate-report", async () => {
-      // TODO: Implement your report generation logic here
-      // const stats = await analytics.getDailyStats();
-      // return generateReportData(stats);
-
-      // Simulate report generation
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-
-      return {
-        generatedAt: new Date().toISOString(),
-        metrics: {
-          users: 100,
-          events: 500,
-        },
-      };
-    });
-
-    // Step 2: Send report via email
-    await step.sendEvent("send-report-email", {
-      name: "app/email.send",
-      data: {
-        to: "admin@example.com",
-        subject: "Daily Report",
-        body: `Daily metrics: ${JSON.stringify(reportData.metrics)}`,
-      },
-    });
-
-    return {
-      reportGenerated: true,
-      timestamp: new Date().toISOString(),
-    };
-  },
-);
-
-/**
- * Example delayed function
- * Demonstrates using step.sleep for delayed execution
- */
-export const welcomeSequence: AppFunction = inngest.createFunction(
-  {
-    id: "welcome-sequence",
-    triggers: [{ event: "app/user.signup" }],
-  },
-  async ({ event, step }) => {
-    const { userId, email, name } = event.data;
-
-    // Send immediate welcome email
-    await step.sendEvent("send-welcome", {
-      name: "app/email.send",
-      data: {
-        to: email,
-        subject: "Welcome to shiftline!",
-        body: `Hi ${name}, welcome aboard!`,
-      },
-    });
-
-    // Wait 1 day before sending tips email
-    await step.sleep("wait-1-day", "1d");
-
-    await step.sendEvent("send-tips", {
-      name: "app/email.send",
-      data: {
-        to: email,
-        subject: "Getting Started Tips",
-        body: `Hi ${name}, here are some tips to get the most out of shiftline...`,
-      },
-    });
-
-    // Wait 3 more days before sending feature highlight
-    await step.sleep("wait-3-days", "3d");
-
-    await step.sendEvent("send-features", {
-      name: "app/email.send",
-      data: {
-        to: email,
-        subject: "Discover More Features",
-        body: `Hi ${name}, have you tried these features yet?`,
-      },
-    });
-
-    return {
-      completed: true,
-      userId,
-      timestamp: new Date().toISOString(),
-    };
-  },
-);
-
-// Export all functions for the serve handler
-export const functions: AppFunction[] = [
-  sendEmail,
-  sendNotification,
-  processData,
-  hourlyCleanup,
-  dailyReport,
-  welcomeSequence,
-];
+export const functions: AppFunction[] = [checkAllContainers, checkSingleContainer, cleanupExpiredSessions];

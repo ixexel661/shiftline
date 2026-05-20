@@ -30,8 +30,8 @@
   },
   "formatter": {
     "enabled": true,
-    "indentStyle": "space",
-    "indentWidth": 2
+    "indentStyle": "tab",
+    "indentWidth": 1
   },
   "assist": { "actions": { "source": { "organizeImports": "on" } } },
   "linter": {
